@@ -30,15 +30,24 @@ from datetime import datetime, timezone
 IPTV = "https://iptv-org.github.io/iptv/"
 EPG = "https://epgshare01.online/epgshare01/"
 
-# Keep these ids and playlist URLs in step with buildSources() in MainScene.brs.
+FREETV = "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8"
+EN = ["ca", "us", "uk", "gb", "ie", "au", "nz", "pl"]
+
+# Keep these ids, playlists and filters in step with buildSources() in MainScene.brs.
+# A playlist is a path under the iptv-org site, or {"u": full URL, "g": [group names], "cc": [tvg-id countries]}.
 SOURCES = {
-    "ca": {"playlists": ["countries/ca.m3u"], "epg": ["epg_ripper_CA2.xml.gz"]},
-    "us": {"playlists": ["countries/us.m3u"], "epg": ["epg_ripper_US2.xml.gz"]},
-    "uk": {"playlists": ["countries/uk.m3u", "countries/gb.m3u"], "epg": ["epg_ripper_UK1.xml.gz"]},
-    "ie": {"playlists": ["countries/ie.m3u"], "epg": ["epg_ripper_IE1.xml.gz"]},
-    "au": {"playlists": ["countries/au.m3u"], "epg": ["epg_ripper_AU1.xml.gz"]},
-    "nz": {"playlists": ["countries/nz.m3u"], "epg": ["epg_ripper_NZ1.xml.gz"]},
-    "pl": {"playlists": ["countries/pl.m3u", "languages/pol.m3u"], "epg": ["epg_ripper_PL1.xml.gz"]},
+    "ca": {"playlists": ["countries/ca.m3u", {"u": FREETV, "g": ["canada"]}], "epg": ["epg_ripper_CA2.xml.gz"]},
+    "us": {"playlists": ["countries/us.m3u", {"u": FREETV, "g": ["usa", "united states", "us"]}], "epg": ["epg_ripper_US2.xml.gz"]},
+    "uk": {"playlists": ["countries/uk.m3u", "countries/gb.m3u", {"u": FREETV, "g": ["uk", "united kingdom", "great britain"]}], "epg": ["epg_ripper_UK1.xml.gz"]},
+    "ie": {"playlists": ["countries/ie.m3u", {"u": FREETV, "g": ["ireland"]}], "epg": ["epg_ripper_IE1.xml.gz"]},
+    "au": {"playlists": ["countries/au.m3u", {"u": FREETV, "g": ["australia"]}], "epg": ["epg_ripper_AU1.xml.gz"]},
+    "nz": {"playlists": ["countries/nz.m3u", {"u": FREETV, "g": ["new zealand"]}], "epg": ["epg_ripper_NZ1.xml.gz"]},
+    "pl": {"playlists": ["countries/pl.m3u", "languages/pol.m3u", {"u": FREETV, "g": ["poland", "polska"]}], "epg": ["epg_ripper_PL1.xml.gz"]},
+    "mv": {"playlists": [{"u": IPTV + "categories/movies.m3u", "cc": EN},
+                         {"u": IPTV + "categories/series.m3u", "cc": EN},
+                         {"u": IPTV + "categories/classic.m3u", "cc": EN}],
+           "epg": ["epg_ripper_US2.xml.gz", "epg_ripper_CA2.xml.gz", "epg_ripper_UK1.xml.gz",
+                   "epg_ripper_AU1.xml.gz", "epg_ripper_NZ1.xml.gz", "epg_ripper_IE1.xml.gz", "epg_ripper_PL1.xml.gz"]},
 }
 
 PAST_SECS = 3 * 3600          # keep programmes that ended up to 3 h ago
@@ -51,8 +60,26 @@ def log(*a):
     print(*a, file=sys.stderr, flush=True)
 
 
+_CACHE = {}
+
+
 def fetch(url_or_path, timeout=120):
-    """Return bytes from a URL or local file path; None on failure."""
+    """Return (decompressed) bytes from a URL or local path; None on failure. Downloads each URL once."""
+    if url_or_path in _CACHE:
+        raw = _CACHE[url_or_path]
+        return gzip.decompress(raw) if raw and raw[:2] == b"\x1f\x8b" else raw
+    raw = _fetch_raw(url_or_path, timeout)
+    _CACHE[url_or_path] = raw
+    if raw and raw[:2] == b"\x1f\x8b":
+        try:
+            return gzip.decompress(raw)
+        except OSError as e:
+            log(f"  ! bad gzip from {url_or_path}: {e}")
+            return None
+    return raw
+
+
+def _fetch_raw(url_or_path, timeout):
     try:
         if re.match(r"^https?://", url_or_path):
             req = urllib.request.Request(url_or_path, headers=UA)
@@ -61,8 +88,6 @@ def fetch(url_or_path, timeout=120):
         else:
             with open(url_or_path, "rb") as f:
                 data = f.read()
-        if data[:2] == b"\x1f\x8b":
-            data = gzip.decompress(data)
         return data
     except Exception as e:  # noqa: BLE001 - any failure just skips that source
         log(f"  ! could not get {url_or_path}: {e}")
@@ -76,13 +101,25 @@ RE_QUAL = re.compile(r"\s*\((\d{3,4}[pi])\)")
 RE_TAG = re.compile(r"\s*\[([^\]]+)\]")
 
 
-def parse_playlist(text):
-    """Yield (key, name) per channel, using the same rules as PlaylistTask.brs."""
+def tvg_country(tvg):
+    base = tvg.lower().split("@")[0]
+    return base.rsplit(".", 1)[1] if "." in base else ""
+
+
+def parse_playlist(text, groups=None, codes=None):
+    """Yield (key, name) per channel, using the same rules and filters as PlaylistTask.brs."""
     for line in text.splitlines():
         line = line.strip()
         if not line.startswith("#EXTINF:"):
             continue
         attrs = {k.lower(): v for k, v in RE_ATTR.findall(line)}
+        group = attrs.get("group-title", "").replace(";", ", ").strip().lower()
+        if group == "undefined":
+            group = ""
+        if groups is not None and group not in groups:
+            continue
+        if codes is not None and tvg_country(attrs.get("tvg-id", "")) not in codes:
+            continue
         last_q = line.rfind('"')
         comma = line.find(",", last_q + 1)
         name = line[comma + 1:].strip() if comma >= 0 else ""
@@ -202,9 +239,14 @@ def build_country(cc, cfg, now, playlist_base=IPTV, epg_base=EPG):
     log(f"[{cc}] channel lists")
     playlist = {}
     for p in cfg["playlists"]:
-        raw = fetch(playlist_base + p)
+        if isinstance(p, dict):
+            url, groups, codes = p["u"], p.get("g"), p.get("cc")
+        else:
+            url, groups, codes = playlist_base + p, None, None
+        raw = fetch(url)
         if raw:
-            for key, name in parse_playlist(raw.decode("utf-8", "replace")):
+            # a channel already listed by an earlier playlist is skipped, matching the app
+            for key, name in parse_playlist(raw.decode("utf-8", "replace"), groups, codes):
                 playlist.setdefault(key, name)
     log(f"[{cc}] {len(playlist)} channels in playlists")
     if not playlist:
