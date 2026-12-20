@@ -108,12 +108,10 @@ def norm(s):
 
 def id_variants(i):
     """Forms of a channel id worth comparing, strongest first."""
-    i = i.strip().lower()
-    out = [i]
-    base = i.split("@")[0]          # iptv-org feed suffix: CBC.ca@HD
-    out.append(base)
-    out.append(norm(base.split(".")[0]))   # CBCToronto.ca -> cbctoronto
-    return [v for v in out if v]
+    i = (i or "").strip().lower()
+    base = i.split("@")[0]                  # iptv-org feed suffix: CBC.ca@HD
+    short = norm(base.split(".")[0])        # CBCToronto.ca -> cbctoronto
+    return [i, base, short]                 # always 3 items; any may be ""
 
 
 def build_matcher(xml_channels):
@@ -121,8 +119,9 @@ def build_matcher(xml_channels):
     exact, fuzzy = {}, {}
     for xid, names in xml_channels.items():
         v = id_variants(xid)
-        exact.setdefault(v[0], xid)
-        exact.setdefault(v[1], xid)
+        for cand in v[:2]:
+            if cand:
+                exact.setdefault(cand, xid)
         for cand in [v[2]] + [norm(n) for n in names]:
             if cand:
                 fuzzy.setdefault(cand, xid)
@@ -133,9 +132,9 @@ def match(key, name, exact, fuzzy):
     if not key.startswith("n:"):
         v = id_variants(key)
         for cand in v[:2]:
-            if cand in exact:
+            if cand and cand in exact:
                 return exact[cand]
-        if v[2] in fuzzy:
+        if v[2] and v[2] in fuzzy:
             return fuzzy[v[2]]
     n = norm(name)
     return fuzzy.get(n) if n else None
@@ -170,7 +169,9 @@ def read_xmltv(data, wanted_cb, now):
     lo, hi = now - PAST_SECS, now + AHEAD_SECS
     for _, elem in ET.iterparse(io.BytesIO(data), events=("end",)):
         if elem.tag == "channel":
-            channels[elem.get("id", "")] = [d.text or "" for d in elem.findall("display-name")]
+            cid = elem.get("id", "")
+            if cid:
+                channels[cid] = [d.text or "" for d in elem.findall("display-name")]
             elem.clear()
         elif elem.tag == "programme":
             if wanted is None:
@@ -229,7 +230,11 @@ def build_country(cc, cfg, now, playlist_base=IPTV, epg_base=EPG):
             stats["matched"] = sum(len(v) for v in wanted.values())
             return wanted
 
-        part = read_xmltv(data, wanted_cb, now)
+        try:
+            part = read_xmltv(data, wanted_cb, now)
+        except Exception as ex:  # noqa: BLE001 - a broken guide file skips, never stops the run
+            log(f"[{cc}] ! skipped {e}: {ex}")
+            continue
         for k, rows in part.items():
             guide.setdefault(k, rows)
         log(f"[{cc}] {e}: {stats.get('xml', 0)} guide channels, {stats.get('matched', 0)} matched, {len(part)} with programmes")
@@ -254,7 +259,11 @@ def main():
     for cc, cfg in SOURCES.items():
         if cc not in wanted:
             continue
-        result = build_country(cc, cfg, now)
+        try:
+            result = build_country(cc, cfg, now)
+        except Exception as ex:  # noqa: BLE001 - one country failing shouldn't stop the others
+            log(f"[{cc}] ! failed: {ex}")
+            result = None
         if result is None:
             summary["countries"][cc] = 0
             continue
